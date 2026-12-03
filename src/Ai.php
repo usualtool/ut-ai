@@ -196,7 +196,7 @@ class Ai {
         $response = curl_exec($ch);
         $error = curl_error($ch);
         $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
+        if(PHP_VERSION_ID < 80000) curl_close($ch);
         if ($response === false) {
             return json_encode(['error' => ['message' => '上游请求失败：' . $error, 'type' => 'upstream_error']], JSON_UNESCAPED_UNICODE);
         }
@@ -299,7 +299,8 @@ class Ai {
         $plain = '';
         $usage = [];
         $got = false;
-        $onLine = function ($line) use ($emit, $useKnowledge, &$plain, &$usage, &$got) {
+        $toolCalls = [];
+        $onLine = function ($line) use ($emit, $useKnowledge, &$plain, &$usage, &$got, &$toolCalls) {
             $line = trim($line);
             if ($line === '') {
                 return;
@@ -368,6 +369,32 @@ class Ai {
                 $got = true;
                 $emit('content', $delta['content']);
             }
+            if (isset($delta['tool_calls']) && is_array($delta['tool_calls'])) {
+                $got = true;
+                foreach ($delta['tool_calls'] as $tc) {
+                    if (!is_array($tc)) {
+                        continue;
+                    }
+                    $idx = (int)($tc['index'] ?? 0);
+                    if (!isset($toolCalls[$idx])) {
+                        $toolCalls[$idx] = ['id' => '', 'type' => 'function', 'function' => ['name' => '', 'arguments' => '']];
+                    }
+                    if (isset($tc['id']) && $tc['id'] !== '') {
+                        $toolCalls[$idx]['id'] = (string)$tc['id'];
+                    }
+                    if (isset($tc['type']) && $tc['type'] !== '') {
+                        $toolCalls[$idx]['type'] = (string)$tc['type'];
+                    }
+                    if (isset($tc['function']) && is_array($tc['function'])) {
+                        if (isset($tc['function']['name']) && $tc['function']['name'] !== '') {
+                            $toolCalls[$idx]['function']['name'] .= (string)$tc['function']['name'];
+                        }
+                        if (isset($tc['function']['arguments']) && $tc['function']['arguments'] !== '') {
+                            $toolCalls[$idx]['function']['arguments'] .= (string)$tc['function']['arguments'];
+                        }
+                    }
+                }
+            }
         };
         $headers = [
             'Content-Type: application/json',
@@ -396,7 +423,7 @@ class Ai {
         curl_exec($ch);
         $error = curl_error($ch);
         $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
+        if(PHP_VERSION_ID < 80000) curl_close($ch);
         if ($buffer !== '') {
             $rest = $buffer;
             $buffer = '';
@@ -409,6 +436,9 @@ class Ai {
             $emit('error', '上游返回 HTTP ' . $httpCode . '：' . substr(trim($plain), 0, 300));
         } elseif (!$got) {
             $emit('error', '上游未返回任何内容');
+        }
+        if (!empty($toolCalls)) {
+            $emit('tool_calls', array_values($toolCalls));
         }
         $emit('done', '', $usage);
     }
@@ -518,7 +548,7 @@ class Ai {
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         $response = curl_exec($ch);
         $error = curl_error($ch);
-        curl_close($ch);
+        if(PHP_VERSION_ID < 80000) curl_close($ch);
         if ($response === false) {
             return json_encode(['error' => ['message' => '上游请求失败：' . $error, 'type' => 'upstream_error']]);
         }
@@ -626,7 +656,7 @@ class Ai {
         });
         curl_exec($ch);
         $error = curl_error($ch);
-        curl_close($ch);
+        if(PHP_VERSION_ID < 80000) curl_close($ch);
         if ($error) {
             echo "data: " . json_encode(['error' => ['message' => $error]]) . "\n\n";
             flush();
