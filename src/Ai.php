@@ -5,7 +5,6 @@ class Ai {
     private $UpstreamApiKey;
     private $MyApiKey;
     private $AllowedModels;
-    private $KnowledgeEnabled;
     private $KnowledgeBaseUrl;
     private $KnowledgeApiKey;
     private $KnowledgeBaseIds;
@@ -30,7 +29,6 @@ class Ai {
             $this->UpstreamApiKey = $config['upstream_api_key'] ?? '';
             $this->MyApiKey = $config['my_api_key'] ?? '';
             $this->AllowedModels = $config['allowed_models'] ?? [];
-            $this->KnowledgeEnabled = !empty($config['knowledge_enabled']);
             $this->KnowledgeBaseUrl = $config['knowledge_base_url'] ?? '';
             $this->KnowledgeApiKey = $config['knowledge_api_key'] ?? '';
             $this->KnowledgeBaseIds = $config['knowledge_base_ids'] ?? [];
@@ -68,7 +66,6 @@ class Ai {
         $this->UpstreamApiKey = $env['UPSTREAM_API_KEY'] ?? '';
         $this->MyApiKey = $env['MY_API_KEY'] ?? '';
         $this->AllowedModels = isset($env['ALLOWED_MODELS']) ? array_map('trim', explode(',', $env['ALLOWED_MODELS'])) : ['glm-4-flash', 'deepseek-chat', 'qwen-turbo'];
-        $this->KnowledgeEnabled = !empty($env['KNOWLEDGE_ENABLED']);
         $this->KnowledgeBaseUrl = $env['KNOWLEDGE_BASE_URL'] ?? '';
         $this->KnowledgeApiKey = $env['KNOWLEDGE_API_KEY'] ?? '';
         $this->KnowledgeBaseIds = isset($env['KNOWLEDGE_BASE_IDS']) ? array_map('trim', explode(',', $env['KNOWLEDGE_BASE_IDS'])) : [];
@@ -144,12 +141,48 @@ class Ai {
         if (!in_array($model, $this->AllowedModels)) {
             return json_encode(['error' => ['message' => '不支持的模型：' . $model]]);
         }
-        list($url, $body, $useKnowledge) = $this->BuildChatRequest($messages, $model, $stream, $options);
+        list($url, $body) = $this->BuildChatRequest($messages, $model, $stream, $options);
         if ($stream) {
-            $this->StreamProxy($url, $body, $useKnowledge, $sessionId);
+            $this->StreamProxy($url, $body, false, $sessionId);
             return '';
         } else {
-            return $this->NormalProxy($url, $body, $useKnowledge, $sessionId);
+            return $this->NormalProxy($url, $body, false, $sessionId);
+        }
+    }
+    /**
+     * 知识库
+     * @param array $messages 消息数组
+     * @param bool $stream 是否流式
+     * @param string $sessionId 会话ID（透传上游 X-Session-Id）
+     * @param array $options 其他可选参数（enable_thinking 可按次覆盖）
+     * @return string 流式返回空字符串，非流式返回 JSON 字符串
+     */
+    public function Know(array $messages, bool $stream = false, string $sessionId='', array $options = []) {
+        if (empty($messages)) {
+            return json_encode(['error' => ['message' => '缺少 messages 参数']]);
+        }
+        if (!$this->IsKnowledgeReady()) {
+            return json_encode(['error' => ['message' => '知识库配置不完整，请检查 KNOWLEDGE_BASE_URL / KNOWLEDGE_BASE_IDS', 'type' => 'config_error']], JSON_UNESCAPED_UNICODE);
+        }
+        $body = array_merge([
+            'model' => $this->KnowledgeModel,
+            'messages' => $this->NormalizeMessages($messages),
+            'stream' => $stream,
+        ], $options);
+        $body['retrieval'] = $this->BuildRetrievalParam();
+        $body['enable_thinking'] = isset($options['enable_thinking']) ? !empty($options['enable_thinking']) : $this->KnowledgeEnableThinking;
+        if (trim($this->SystemPrompt) !== '' && !$this->HasSystemMessage($body['messages'])) {
+            array_unshift($body['messages'], [
+                'role' => 'system',
+                'content' => $this->SystemPrompt,
+            ]);
+        }
+        $url = rtrim($this->KnowledgeBaseUrl, '/') . '/chat';
+        if ($stream) {
+            $this->StreamProxy($url, $body, true, $sessionId);
+            return '';
+        } else {
+            return $this->NormalProxy($url, $body, true, $sessionId);
         }
     }
     /**
@@ -213,12 +246,12 @@ class Ai {
         return json_encode($data, JSON_UNESCAPED_UNICODE);
     }
     /**
-     * 构建上游请求
+     * 构建上游请求（纯对话补全，固定走上游接口）
      * @param array $messages 消息数组
      * @param string $model 模型名称
      * @param bool $stream 是否流式
      * @param array $options 其他可选参数
-     * @return array array($url, $body, $useKnowledge)
+     * @return array array($url, $body)
      */
     private function BuildChatRequest(array $messages, string $model, bool $stream, array $options = []): array {
         $body = array_merge([
@@ -226,25 +259,17 @@ class Ai {
             'messages' => $this->NormalizeMessages($messages),
             'stream' => $stream,
         ], $options);
-        $useKnowledge = $this->IsKnowledgeEnabled();
-        if ($useKnowledge) {
-            $url = rtrim($this->KnowledgeBaseUrl, '/') . '/chat';
-            $body['retrieval'] = $this->BuildRetrievalParam();
-            $body['model'] = $this->KnowledgeModel;
-            $body['enable_thinking'] = $this->KnowledgeEnableThinking;
-        } else {
-            $url = rtrim($this->UpstreamBaseUrl, '/') . '/chat/completions';
-            $body['thinking'] = [
-                'type' => $this->EnableThinking ? 'enabled' : 'disabled'
-            ];
-        }
+        $url = rtrim($this->UpstreamBaseUrl, '/') . '/chat/completions';
+        $body['thinking'] = [
+            'type' => $this->EnableThinking ? 'enabled' : 'disabled'
+        ];
         if (trim($this->SystemPrompt) !== '' && !$this->HasSystemMessage($body['messages'])) {
             array_unshift($body['messages'], [
                 'role' => 'system',
                 'content' => $this->SystemPrompt,
             ]);
         }
-        return [$url, $body, $useKnowledge];
+        return [$url, $body];
     }
     /**
      * 命令行流式对话
@@ -274,18 +299,16 @@ class Ai {
             $emit('done', '', []);
             return;
         }
-        list($url, $body, $useKnowledge) = $this->BuildChatRequest($messages, $model, true, $options);
-        $base = $useKnowledge ? $this->KnowledgeBaseUrl : $this->UpstreamBaseUrl;
-        $apiKey = ($useKnowledge && !empty($this->KnowledgeApiKey)) ? $this->KnowledgeApiKey : $this->UpstreamApiKey;
+        list($url, $body) = $this->BuildChatRequest($messages, $model, true, $options);
+        $base = $this->UpstreamBaseUrl;
+        $apiKey = $this->UpstreamApiKey;
         if (trim((string)$base) === '') {
-            $emit('error', '上游地址为空，请检查 UPSTREAM_BASE_URL'
-                . ($useKnowledge ? ' / KNOWLEDGE_BASE_URL' : ''));
+            $emit('error', '上游地址为空，请检查 UPSTREAM_BASE_URL');
             $emit('done', '', []);
             return;
         }
         if ((string)$apiKey === '') {
-            $emit('error', '上游密钥为空，请检查 UPSTREAM_API_KEY'
-                . ($useKnowledge ? ' / KNOWLEDGE_API_KEY' : ''));
+            $emit('error', '上游密钥为空，请检查 UPSTREAM_API_KEY');
             $emit('done', '', []);
             return;
         }
@@ -300,7 +323,7 @@ class Ai {
         $usage = [];
         $got = false;
         $toolCalls = [];
-        $onLine = function ($line) use ($emit, $useKnowledge, &$plain, &$usage, &$got, &$toolCalls) {
+        $onLine = function ($line) use ($emit, &$plain, &$usage, &$got, &$toolCalls) {
             $line = trim($line);
             if ($line === '') {
                 return;
@@ -330,32 +353,6 @@ class Ai {
             }
             if (isset($event['usage']) && is_array($event['usage']) && !empty($event['usage'])) {
                 $usage = $event['usage'];
-            }
-            if ($useKnowledge && isset($event['type'])) {
-                switch ($event['type']) {
-                    case 'thought':
-                    case 'reasoning':
-                        if (!$this->KnowledgeEnableThinking) {
-                            break;
-                        }
-                        if (isset($event['data']) && $this->ToText($event['data']) !== '') {
-                            $got = true;
-                            $emit('reasoning', $event['data']);
-                        }
-                        break;
-                    case 'answer':
-                        if (isset($event['data']) && $this->ToText($event['data']) !== '') {
-                            $got = true;
-                            $emit('content', $event['data']);
-                        }
-                        break;
-                    case 'done':
-                        if (isset($event['usage']) && is_array($event['usage'])) {
-                            $usage = $event['usage'];
-                        }
-                        break;
-                }
-                return;
             }
             if (!isset($event['choices'][0]['delta']) || !is_array($event['choices'][0]['delta'])) {
                 return;
@@ -485,28 +482,18 @@ class Ai {
             'messages' => $this->NormalizeMessages($input['messages']),
             'stream' => !empty($input['stream']),
         ], array_intersect_key($input, array_flip(['temperature', 'top_p', 'max_tokens', 'stop'])));
-        $useKnowledge = $this->IsKnowledgeEnabled() && isset($input['retrieval']);
-        if ($useKnowledge) {
-            $url = rtrim($this->KnowledgeBaseUrl, '/') . '/chat';
-            $body['retrieval'] = array_merge(
-                $this->BuildRetrievalParam(),
-                is_array($input['retrieval']) ? $input['retrieval'] : []
-            );
-            $body['enable_thinking'] = $input['enable_thinking'] ?? $this->KnowledgeEnableThinking;
+        $url = rtrim($this->UpstreamBaseUrl, '/') . '/chat/completions';
+        if (isset($input['thinking']) && is_array($input['thinking'])) {
+            $body['thinking'] = $input['thinking'];
         } else {
-            $url = rtrim($this->UpstreamBaseUrl, '/') . '/chat/completions';
-            if (isset($input['thinking']) && is_array($input['thinking'])) {
-                $body['thinking'] = $input['thinking'];
-            } else {
-                $body['thinking'] = [
-                    'type' => $this->EnableThinking ? 'enabled' : 'disabled'
-                ];
-            }
+            $body['thinking'] = [
+                'type' => $this->EnableThinking ? 'enabled' : 'disabled'
+            ];
         }
         if ($body['stream']) {
-            $this->StreamProxy($url, $body, $useKnowledge);
+            $this->StreamProxy($url, $body);
         } else {
-            $response = $this->NormalProxy($url, $body, $useKnowledge);
+            $response = $this->NormalProxy($url, $body);
             echo $response;
         }
     }
@@ -706,11 +693,11 @@ class Ai {
         return array_values($messages);
     }
     /**
-     * 判断知识库功能是否可用
+     * 判断知识库配置是否完整
      * @return bool
      */
-    private function IsKnowledgeEnabled(): bool {
-        return $this->KnowledgeEnabled && !empty($this->KnowledgeBaseUrl) && !empty($this->KnowledgeBaseIds);
+    private function IsKnowledgeReady(): bool {
+        return !empty($this->KnowledgeBaseUrl) && !empty($this->KnowledgeBaseIds);
     }
     /**
      * 构建 retrieval 参数
