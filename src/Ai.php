@@ -19,6 +19,10 @@ class Ai {
     private $ImageSize;
     private $ImageBaseUrl;
     private $ImageApiKey;
+    private $TtsBaseUrl;
+    private $TtsApiKey;
+    private $TtsModel;
+    private $TtsVoice;
     /**
      * 构造函数：初始化配置
      * @param array $config 配置数组
@@ -43,6 +47,10 @@ class Ai {
             $this->ImageSize = $config['image_size'] ?? '1024x1024';
             $this->ImageBaseUrl = $config['image_base_url'] ?? '';
             $this->ImageApiKey = $config['image_api_key'] ?? '';
+            $this->TtsBaseUrl = $config['tts_base_url'] ?? '';
+            $this->TtsApiKey = $config['tts_api_key'] ?? '';
+            $this->TtsModel = $config['tts_model'] ?? 'gpt-4o-mini-tts';
+            $this->TtsVoice = $config['tts_voice'] ?? 'alloy';
         } else {
             $this->LoadEnvConfig();
         }
@@ -80,6 +88,10 @@ class Ai {
         $this->ImageSize = $env['IMAGE_SIZE'] ?? '1024x1024';
         $this->ImageBaseUrl = $env['IMAGE_BASE_URL'] ?? '';
         $this->ImageApiKey = $env['IMAGE_API_KEY'] ?? '';
+        $this->TtsBaseUrl = $env['TTS_BASE_URL'] ?? '';
+        $this->TtsApiKey = $env['TTS_API_KEY'] ?? '';
+        $this->TtsModel = $env['TTS_MODEL'] ?? 'gpt-4o-mini-tts';
+        $this->TtsVoice = $env['TTS_VOICE'] ?? 'alloy';
     }
     /**
      * 解析提示词配置
@@ -244,6 +256,78 @@ class Ai {
             return json_encode(['error' => ['message' => '上游未返回图片数据', 'type' => 'upstream_error']], JSON_UNESCAPED_UNICODE);
         }
         return json_encode($data, JSON_UNESCAPED_UNICODE);
+    }
+    /**
+     * 语音合成（OpenAI 兼容协议 POST {base}/audio/speech，返回 mp3 二进制）
+     * @param string $text 合成文本
+     * @param array $options 可选：model、voice、response_format、speed、instructions
+     * @return array binary、content_type、error
+     */
+    public function Tts(string $text, array $options = []) {
+        $fail = ['binary' => '', 'content_type' => '', 'error' => ''];
+        $text = trim($text);
+        if ($text === '') {
+            $fail['error'] = '缺少文本内容';
+            return $fail;
+        }
+        $baseUrl = trim((string)$this->TtsBaseUrl);
+        $apiKey = trim((string)$this->TtsApiKey);
+        if ($baseUrl === '') {
+            $fail['error'] = '语音合成配置不完整，请检查 TTS_BASE_URL';
+            return $fail;
+        }
+        if ($apiKey === '') {
+            $fail['error'] = '语音合成配置不完整，请检查 TTS_API_KEY';
+            return $fail;
+        }
+        $body = array_merge([
+            'model' => $this->TtsModel !== '' ? $this->TtsModel : 'gpt-4o-mini-tts',
+            'voice' => $this->TtsVoice !== '' ? $this->TtsVoice : 'alloy',
+            'input' => $text,
+            'response_format' => 'mp3',
+        ], array_intersect_key($options, array_flip(['model', 'voice', 'response_format', 'speed', 'instructions'])));
+        $payload = json_encode($body, JSON_UNESCAPED_UNICODE);
+        if ($payload === false) {
+            $fail['error'] = '请求体编码失败（' . json_last_error_msg() . '）';
+            return $fail;
+        }
+        $url = rtrim($baseUrl, '/') . '/audio/speech';
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => $payload,
+            CURLOPT_HTTPHEADER => [
+                'Content-Type: application/json',
+                'Authorization: Bearer ' . $apiKey,
+            ],
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT => 120,
+        ]);
+        $response = curl_exec($ch);
+        $error = curl_error($ch);
+        $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $contentType = (string)curl_getinfo($ch, CURLINFO_CONTENT_TYPE);
+        if(PHP_VERSION_ID < 80000) curl_close($ch);
+        if ($response === false || $response === '') {
+            $fail['error'] = '语音合成请求失败：' . ($error !== '' ? $error : '上游返回为空');
+            return $fail;
+        }
+        if ($httpCode >= 400) {
+            $detail = json_decode($response, true);
+            $message = is_array($detail) && isset($detail['error'])
+                ? (is_array($detail['error']) ? (isset($detail['error']['message']) ? $detail['error']['message'] : json_encode($detail['error'], JSON_UNESCAPED_UNICODE)) : (string)$detail['error'])
+                : substr($response, 0, 300);
+            $fail['error'] = '语音合成失败 HTTP ' . $httpCode . '：' . $message;
+            return $fail;
+        }
+        if ($response[0] === '{' && json_decode($response, true) !== null) {
+            $detail = json_decode($response, true);
+            $fail['error'] = '语音合成失败：' . (isset($detail['error']) ? (is_array($detail['error']) ? (string)($detail['error']['message'] ?? json_encode($detail['error'], JSON_UNESCAPED_UNICODE)) : (string)$detail['error']) : substr($response, 0, 300));
+            return $fail;
+        }
+        $fail['binary'] = $response;
+        $fail['content_type'] = $contentType;
+        return $fail;
     }
     /**
      * 构建上游请求（纯对话补全，固定走上游接口）
